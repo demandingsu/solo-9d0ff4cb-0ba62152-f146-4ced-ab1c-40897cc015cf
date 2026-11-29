@@ -2,6 +2,7 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import FileResponse
 
+from .. import spatial
 from ..config import MAX_OUTPUT_DIM
 from ..database import get_db, write_lock
 from ..schemas import CropIn, CropListItem, CropOut
@@ -45,6 +46,7 @@ def create_crop(image_id: str, payload: CropIn, conn=Depends(get_db)):
 
         # 新裁图始终使用当前全部遮挡框
         occlusions = list_occlusions(conn, image_id)
+        image_key = spatial.ensure_image_key(conn, image_id)
         crop_id, path = render_crop_image(
             image_id,
             occlusions,
@@ -52,11 +54,20 @@ def create_crop(image_id: str, payload: CropIn, conn=Depends(get_db)):
             (payload.out_width, payload.out_height),
         )
         created_at = utcnow_iso()
-        conn.execute(
+        cur = conn.execute(
             "INSERT INTO crops (id, image_id, x, y, width, height, out_width, out_height, "
             "file_path, active, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
             (crop_id, image_id, payload.x, payload.y, payload.width, payload.height,
              payload.out_width, payload.out_height, str(path), created_at),
+        )
+        crop_key = cur.lastrowid
+        conn.execute("UPDATE crops SET crop_key = ? WHERE id = ?", (crop_key, crop_id))
+        # 新登记的裁图立即进区域索引，下一次补遮挡框就参与停用判断
+        spatial.index_crop(
+            conn,
+            image_key,
+            crop_key,
+            (payload.x, payload.y, payload.width, payload.height),
         )
         conn.commit()
 

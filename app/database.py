@@ -6,6 +6,7 @@
 import sqlite3
 import threading
 
+from . import spatial
 from .config import DB_PATH, ensure_dirs
 
 write_lock = threading.RLock()
@@ -18,6 +19,12 @@ SCHEMA = [
         width      INTEGER NOT NULL,
         height     INTEGER NOT NULL,
         created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS image_keys (
+        image_id  TEXT PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
+        image_key INTEGER NOT NULL UNIQUE
     )
     """,
     """
@@ -46,7 +53,8 @@ SCHEMA = [
         active            INTEGER NOT NULL DEFAULT 1,
         deactivated_at    TEXT,
         deactivate_reason TEXT,
-        created_at        TEXT NOT NULL
+        created_at        TEXT NOT NULL,
+        crop_key          INTEGER
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_occlusions_image ON occlusions(image_id)",
@@ -54,17 +62,37 @@ SCHEMA = [
 ]
 
 
+def _apply_column_migrations(conn: sqlite3.Connection) -> None:
+    """旧数据卷补列（ADD COLUMN 幂等检查），并给旧裁图补稳定 crop_key。"""
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(crops)")}
+    if "crop_key" not in cols:
+        conn.execute("ALTER TABLE crops ADD COLUMN crop_key INTEGER")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_crops_key ON crops(crop_key)")
+    if conn.execute("SELECT COUNT(*) FROM crops WHERE crop_key IS NULL").fetchone()[0]:
+        conn.execute(
+            "UPDATE crops SET crop_key = rowid WHERE crop_key IS NULL"
+        )
+
+
 def init_db() -> None:
+    """建表 + 建区域索引 + 旧卷回填，全部在一个事务里；迁移与写入互斥。"""
     ensure_dirs()
-    conn = sqlite3.connect(DB_PATH)
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA foreign_keys=ON")
-        for stmt in SCHEMA:
-            conn.execute(stmt)
-        conn.commit()
-    finally:
-        conn.close()
+    with write_lock:
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            for stmt in SCHEMA:
+                conn.execute(stmt)
+            _apply_column_migrations(conn)
+            spatial.initialize(conn)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
 
 def get_conn() -> sqlite3.Connection:

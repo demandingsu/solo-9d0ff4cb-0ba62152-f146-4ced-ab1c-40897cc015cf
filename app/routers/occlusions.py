@@ -1,9 +1,11 @@
 """遮挡框：按原图像素画不透明色块；补画时停用受影响的旧裁图链接。"""
 from fastapi import APIRouter, Depends, HTTPException
 
+from .. import spatial
 from ..database import get_db, write_lock
 from ..schemas import OcclusionIn, OcclusionOut
 from ..services import (
+    count_newly_covered,
     crop_intersects_mask,
     find_newly_covered_pixels,
     parse_hex_color,
@@ -36,24 +38,21 @@ def add_occlusion(image_id: str, payload: OcclusionIn, conn=Depends(get_db)):
             raise HTTPException(status_code=400, detail=str(exc))
 
         color_hex = "#{:02X}{:02X}{:02X}".format(*rgb)
-
-        # 既有遮挡框（原图像素坐标）
-        existing = conn.execute(
-            "SELECT x, y, width, height FROM occlusions WHERE image_id = ? ORDER BY id",
-            (image_id,),
-        ).fetchall()
-        existing_boxes = [(r["x"], r["y"], r["width"], r["height"]) for r in existing]
-
         new_box = (payload.x, payload.y, payload.width, payload.height)
-        newly_mask = find_newly_covered_pixels((img_w, img_h), existing_boxes, new_box)
-        bbox = newly_mask.getbbox()
-        if bbox is None:
-            newly_pixels = 0
-        else:
-            # 单通道二值掩膜，灰度总和 / 255 即非零（新盖住）像素数
-            from PIL import ImageStat
+        image_key = spatial.ensure_image_key(conn, image_id)
 
-            newly_pixels = round(ImageStat.Stat(newly_mask.crop(bbox)).sum[0] / 255)
+        # 只取与新框相交的旧遮挡框：区域索引按“这张合照 + 新框范围”收紧，
+        # 不再把整张合照的全部旧框取回 Python 扫描
+        existing_boxes = spatial.occlusions_in_region(conn, image_id, image_key, new_box)
+
+        # 像素缓冲只看新框这块区域；旧框重叠处只扣一次。
+        # 没有旧框相交（首次补框常见）时整块都是新像素，连缓冲都不用分配。
+        if existing_boxes:
+            newly_mask = find_newly_covered_pixels(existing_boxes, new_box)
+            newly_pixels = count_newly_covered(newly_mask)
+        else:
+            newly_mask = None
+            newly_pixels = new_box[2] * new_box[3]
 
         created_at = utcnow_iso()
         cur = conn.execute(
@@ -62,16 +61,23 @@ def add_occlusion(image_id: str, payload: OcclusionIn, conn=Depends(get_db)):
             (image_id, payload.x, payload.y, payload.width, payload.height, color_hex, created_at),
         )
         occlusion_id = cur.lastrowid
+        spatial.index_occlusion(conn, image_key, occlusion_id, new_box)
 
-        # 停用裁入了“新框中原先没盖住像素”的旧裁图；其余旧图保持可下载
-        rows = conn.execute(
-            "SELECT id, x, y, width, height FROM crops WHERE image_id = ? AND active = 1",
-            (image_id,),
-        ).fetchall()
+        # 停用裁入了“新框中原先没盖住像素”的在用裁图；其余旧图保持可下载。
+        # 先用区域索引找出与新框相交的 active 裁图，再用新像素掩膜精确判定。
         deactivated: list[str] = []
+        if newly_pixels:
+            rows = spatial.active_crops_in_region(conn, image_id, image_key, new_box)
+        else:
+            rows = []
         for row in rows:
-            crop = {"x": row["x"], "y": row["y"], "width": row["width"], "height": row["height"]}
-            if crop_intersects_mask(crop, newly_mask):
+            if newly_mask is None:
+                hit = True  # 无旧框相交：整个裁切框只要与新框相交就有新像素
+            else:
+                hit = crop_intersects_mask(
+                    (row["x"], row["y"], row["width"], row["height"]), newly_mask, new_box
+                )
+            if hit:
                 conn.execute(
                     "UPDATE crops SET active = 0, deactivated_at = ?, "
                     "deactivate_reason = 'new_occlusion_uncovered_pixels' WHERE id = ?",

@@ -94,56 +94,51 @@ def list_occlusions(conn, image_id: str) -> list[tuple]:
 
 # ---------------------------------------------------------------------------
 # 补遮挡框：只停用“裁入了新框中原先没盖住的像素”的旧裁图
+#
+# 像素缓冲只覆盖新框本身（宽 x 高），不再按整张原图分配；
+# 旧框只把与新框相交的部分画进核销掩膜，重叠多次也只扣一次。
 # ---------------------------------------------------------------------------
 
-def _covered_mask(size: tuple[int, int], boxes: list[tuple[int, int, int, int]]) -> Image.Image:
-    """根据框列表生成单通道覆盖掩膜（已盖住像素 = 255）。"""
+def find_newly_covered_pixels(existing_boxes: list[tuple[int, int, int, int]],
+                              new_box: tuple[int, int, int, int]) -> Image.Image:
+    """返回单通道掩膜：尺寸恰为新框，新盖住像素 = 255、旧框已盖 = 0。
+
+    existing_boxes 只需传入与新框相交的旧框（可由区域索引查出）。
+    """
     from PIL import ImageDraw
 
-    mask = Image.new("L", size, 0)
+    x, y, w, h = new_box
+    mask = Image.new("L", (w, h), 255)  # 整个新框先视为“新像素”
     draw = ImageDraw.Draw(mask)
-    for x, y, w, h in boxes:
-        draw.rectangle([x, y, x + w - 1, y + h - 1], fill=255)
+    for ox, oy, ow, oh in existing_boxes:
+        # 旧框裁到新框范围内；画 0 多次结果相同，重叠处只扣一次
+        x0, y0 = max(ox, x), max(oy, y)
+        x1, y1 = min(ox + ow, x + w), min(oy + oh, y + h)
+        if x0 < x1 and y0 < y1:
+            draw.rectangle([x0 - x, y0 - y, x1 - x - 1, y1 - y - 1], fill=0)
     return mask
 
 
-def find_newly_covered_pixels(image_size: tuple[int, int],
-                              existing_boxes: list[tuple[int, int, int, int]],
-                              new_box: tuple[int, int, int, int]) -> Image.Image:
-    """返回单通道掩膜：新框里原先没被任何旧遮挡框盖住的像素（即本次“新盖住”的像素）。"""
-    old_covered = _covered_mask(image_size, existing_boxes)
-    new_mask = _covered_mask(image_size, [new_box])
-    # 新框像素 - 旧已覆盖像素
-    from PIL import ImageChops
-
-    return ImageChops.subtract(new_mask, old_covered)
+def count_newly_covered(mask: Image.Image) -> int:
+    """掩膜是 0/255 二值，直方图 255 桶就是新盖住像素数（mask 只等于新框大小）。"""
+    return mask.histogram()[255]
 
 
-def crop_intersects_mask(crop: dict, newly_mask: Image.Image) -> bool:
-    """判断某旧裁图的裁切区域（原图像素）是否包含任一“新盖住”的像素。"""
-    region = newly_mask.crop((crop["x"], crop["y"],
-                              crop["x"] + crop["width"], crop["y"] + crop["height"]))
+def crop_intersects_mask(crop_box: tuple[int, int, int, int],
+                         newly_mask: Image.Image,
+                         new_box: tuple[int, int, int, int]) -> bool:
+    """裁切区域是否含任一“新盖住”像素。
+
+    掩膜坐标以新框左上角为原点，先把裁切框换算到新框局部坐标再裁剪。
+    """
+    x, y, w, h = new_box
+    cx, cy, cw, ch = crop_box
+    x0, y0 = max(cx, x), max(cy, y)
+    x1, y1 = min(cx + cw, x + w), min(cy + ch, y + h)
+    if x0 >= x1 or y0 >= y1:
+        return False  # 裁切区域与新框不相交，不可能碰到新像素
+    region = newly_mask.crop((x0 - x, y0 - y, x1 - x, y1 - y))
     return region.getbbox() is not None
-
-
-def deactivate_affected_crops(conn, image_id: str,
-                              newly_mask: Image.Image) -> list[str]:
-    """停用受影响的 active 裁图，返回被停用的 crop_id 列表。"""
-    rows = conn.execute(
-        "SELECT id, x, y, width, height FROM crops WHERE image_id = ? AND active = 1",
-        (image_id,),
-    ).fetchall()
-    deactivated: list[str] = []
-    for row in rows:
-        crop = {"x": row["x"], "y": row["y"], "width": row["width"], "height": row["height"]}
-        if crop_intersects_mask(crop, newly_mask):
-            conn.execute(
-                "UPDATE crops SET active = 0, deactivated_at = ?, "
-                "deactivate_reason = 'new_occlusion_uncovered_pixels' WHERE id = ?",
-                (utcnow_iso(), row["id"]),
-            )
-            deactivated.append(row["id"])
-    return deactivated
 
 
 def render_crop_image(image_id: str,

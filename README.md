@@ -55,11 +55,24 @@ APP_DATA_DIR=./data .venv/bin/uvicorn app.main:app --reload
 ## 数据模型（SQLite，WAL 模式）
 
 - `images(id, filename, width, height, created_at)`
+- `image_keys(image_id, image_key)`：图片的整数键，空间索引用（旧卷启动时自动回填）
 - `occlusions(id, image_id, x, y, width, height, color, created_at)`
-- `crops(id, image_id, 裁切框4字段, out_width, out_height, file_path, active, deactivated_at, deactivate_reason, created_at)`
+- `crops(id, image_id, 裁切框4字段, out_width, out_height, file_path, active, deactivated_at, deactivate_reason, created_at, crop_key)`
+- 空间索引（启动时自动建；旧卷回填）：
+  - `occlusion_boxes` / `crop_boxes`：`rtree_i32` 虚表，维度为“图片整数键 + 框边界”，
+    按“哪张合照 + 哪个区域”同时收紧；
+  - SQLite 未编译 RTree 时退回表达式索引 `idx_occlusions_region` / `idx_crops_region_active`
+    （`image_id, x, x+width, y, y+height`，裁图索引带 `WHERE active = 1`）。
+  - 补框只查询与新框相交的旧遮挡框和在用裁图；索引与业务写入同事务，新登记裁图从下一次补框起生效。
 
 写操作（补遮挡 + 停用旧裁图、出图 + 登记）在进程内写锁下走单事务，保证原子性；
 每个请求一条 SQLite 连接（`check_same_thread=False`，适配 FastAPI 同步路由线程池）。
+
+### 补框计算范围
+
+- 新盖住像素掩膜**只分配新框大小**（宽 x 高），不再按整张原图分配；
+- 旧遮挡框只把与新框相交的部分画进掩膜，多处重叠只扣一次；
+- 新框与所有旧框都不相交时直接返回“整框都是新像素”，不分配掩膜。
 
 ## 自测
 
@@ -71,12 +84,37 @@ APP_DATA_DIR=./data .venv/bin/uvicorn app.main:app --reload
 - `tests/test_crop_pipeline.py`：输出尺寸、不透明色块、**裁切边缘半张脸先盖后缩**、框外遮挡不串图、多框叠加。
 - `tests/test_occlusion_lifecycle.py`：补画只停用受影响裁图、重复覆盖旧像素不停用、部分重叠仅新像素触发、
   边缘相交停用、`410` 响应体、停用后重出图可用、列表状态。
+- `tests/test_occlusion_region_index.py`：旧框重叠只扣一次、区域查询（RTree / 表达式索引两条路径）、
+  别张合照记录隔离、新裁图从下一次补框起参与、旧卷升级回填、补框失败回滚与重试计数。
+- `tests/manual/bench_region_query.py`：**区域查询开销对比**（旧实现 vs 新实现，本图/别图记录量三档）。
 - `tests/manual/`：生成模拟合照的脚本与对运行中服务的端到端冒烟脚本（httpx + 像素断言 + 图片目检）。
+
+### 实测结果（本机，Python 3.12 / SQLite 3.40.1，4000x3000 原图，新框 400x300）
+
+`tests/manual/bench_region_query.py`（不含 HTTP 与服务框架开销，取 10 次中位数）：
+
+| 场景 | 旧实现 | 新实现 | 提速 |
+| --- | --- | --- | --- |
+| 本图无远处记录（基线） | 1655.7 ms | 1.59 ms | ~1041x |
+| 本图 20000 条远处记录（旧遮挡 10000 / 在用裁图 10050） | 1902.7 ms | 1.62 ms | ~1174x |
+| 其他合照 20000 条记录、本图无远处记录 | 1627.0 ms | 1.64 ms | ~995x |
+
+- 旧实现的耗时几乎不随记录数变化，是因为瓶颈是“整图 4000x3000 掩膜 + 全量取回”；
+  新实现两档均为 ~1.6 ms，且别张合照的记录量不影响本图。
+- 单独压测区域查询（100000 条同图记录）：RTree ~12.5 ms/次，表达式索引 ~27.1 ms/次（Web 请求另有开销，
+  但都只与相交记录数相关）。
+- 补框失败重试（`POST /occlusions` 触发数据库错误）：返回 500；遮挡记录数不变、旧裁图仍 `200`；
+  去掉故障后重试同一框，新盖像素按“失败那次未生效”计算（400 像素），旧裁图转为 `410`；
+  再重试同一框得 0 新像素、不再重复停用。
+- 旧数据卷升级（旧版 schema + 无 `image_keys` / 无空间索引）：启动后自动补 `crop_key` 与空间索引回填，
+  按区域查旧框与旧裁图正常；补框计数与升级前逻辑一致；升级后新登记的裁图从下一次补框起参与判断。
 
 ## 已知边界 / 未完成项
 
-- 运行环境未安装 Docker，**compose 配置只做了 YAML 与 Dockerfile 静态核对，未实际 `docker compose up` 验证**；
-  容器外已用 uvicorn 完整跑通同一应用与同一数据目录布局（`/data` 等价路径）。
+- 运行环境没有可用的 Docker 守护进程 / 用户命名空间（`docker` 与 rootless 均无法启动），
+  **compose 只做了 `docker compose config` 静态校验与等价目录布局的 uvicorn 实跑，未实际 `docker compose up`**。
+- RTree 索引表的 `id` 依赖 `occlusions.id`（AUTOINCREMENT）与 `crops.crop_key`（登记时的 rowid）；
+  启动时会核对行数，不一致则整体重建。运行中不提供删除 / VACUUM 接口，若外部直接改库需重启或手动重建。
 - 未做用户鉴权 / 多租户隔离，下载链接是可猜测的随机 id（知道 id 即可下载）。
 - 未限制上传文件大小与并发数；超大图依赖 `MAX_OUTPUT_DIM`（单边 10000px）兜底输出尺寸。
 - 遮挡框只支持矩形纯色块，不支持多边形 / 马赛克 / 模糊。
